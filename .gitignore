@@ -1,0 +1,4 @@
+alloy_combinations.csv
+data_virtual_record.csv
+*.pyc
+__pycache__/
