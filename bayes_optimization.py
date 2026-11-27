@@ -11,7 +11,7 @@ class ThreeObjectiveParetoPipeline:
     def __init__(self, path_xlsx, path_param, target_model_map=None, top_k_map=None, xgb_para_map=None, tree_model_para_map=None, alpha_map=None, manual_feature_map=None, cv_splits=5, use_rfecv=False, random_state=42):
         self.path_xlsx = path_xlsx
         self.path_param = path_param
-        self.target_model_map = {"TS": "XGB+GPR", "IP": "XGB", "JS": "GPR"} if target_model_map is None else target_model_map
+        self.target_model_map = {"TS": "XGB", "IP": "XGB", "JS": "RandomForest"} if target_model_map is None else target_model_map
         self.top_k_map = {} if top_k_map is None else top_k_map
         self.xgb_para_map = {} if xgb_para_map is None else xgb_para_map
         self.tree_model_para_map = {} if tree_model_para_map is None else tree_model_para_map
@@ -282,7 +282,68 @@ class ThreeObjectiveDiscreteBO:
         model = ModelListGP(*models)
         return SumMarginalLogLikelihood(model.likelihood, model), model
 
-    def run(self, init_points=32, batch_size=4, n_batches=10, mc_samples=128, acquisition_name="qEHVI"):
+    def _match_initial_raw_indices(self, initial_raw_x, initial_match_columns=None):
+        if initial_raw_x is None:
+            return None
+
+        initial_raw_x = initial_raw_x.reset_index(drop=True).copy()
+        if initial_match_columns is None:
+            initial_match_columns = [col for col in initial_raw_x.columns if col in self.candidate_raw_x.columns]
+        else:
+            initial_match_columns = [col for col in initial_match_columns if col in initial_raw_x.columns and col in self.candidate_raw_x.columns]
+        if not initial_match_columns:
+            raise ValueError("No common columns are available to match explicit initial BO points.")
+
+        def make_key_frame(df):
+            key_df = df.loc[:, initial_match_columns].copy()
+            for col in initial_match_columns:
+                key_df[col] = pd.to_numeric(key_df[col], errors="ignore")
+                if pd.api.types.is_numeric_dtype(key_df[col]):
+                    key_df[col] = key_df[col].round(10)
+                else:
+                    key_df[col] = key_df[col].astype(str)
+            return key_df
+
+        candidate_key_df = make_key_frame(self.candidate_raw_x)
+        initial_key_df = make_key_frame(initial_raw_x)
+
+        candidate_lookup = {}
+        for candidate_idx, key_values in candidate_key_df.iterrows():
+            candidate_lookup.setdefault(tuple(key_values.tolist()), []).append(candidate_idx)
+
+        matched_indices = []
+        missing_keys = []
+        for _, key_values in initial_key_df.iterrows():
+            key = tuple(key_values.tolist())
+            available_indices = candidate_lookup.get(key, [])
+            if not available_indices:
+                missing_keys.append(key)
+                continue
+            matched_indices.append(int(available_indices.pop(0)))
+
+        if missing_keys:
+            raise ValueError(
+                "Some explicit initial BO points were not found in the candidate pool "
+                f"after filtering. Missing count: {len(missing_keys)}."
+            )
+        if len(set(matched_indices)) != len(matched_indices):
+            raise ValueError("Explicit initial BO points matched duplicate candidate-pool indices.")
+        return np.array(matched_indices, dtype=int)
+
+    def run(
+        self,
+        init_points=32,
+        batch_size=4,
+        n_batches=10,
+        mc_samples=128,
+        acquisition_name="qEHVI",
+        initial_raw_x=None,
+        initial_match_columns=None,
+        target_objectives=None,
+        stop_on_target=False,
+        target_tolerance=0.0,
+        discrete_acqf_max_batch_size=2048,
+    ):
         import torch
         from botorch import fit_gpytorch_mll
         from botorch.acquisition.multi_objective.monte_carlo import qExpectedHypervolumeImprovement
@@ -306,8 +367,20 @@ class ThreeObjectiveDiscreteBO:
         if acquisition_name != "qEHVI":
             raise ValueError("Only qEHVI is supported in the current BO workflow.")
 
+        if target_objectives is not None:
+            target_objectives = {name: float(target_objectives[name]) for name in self.objective_names if name in target_objectives}
+            missing_targets = [name for name in self.objective_names if name not in target_objectives]
+            if missing_targets:
+                raise ValueError(f"target_objectives is missing objective columns: {missing_targets}")
+
         rng = np.random.default_rng(self.random_state)
-        initial_idx = rng.choice(n_candidates, size=init_points, replace=False)
+        initial_idx = self._match_initial_raw_indices(initial_raw_x, initial_match_columns=initial_match_columns)
+        if initial_idx is None:
+            initial_idx = rng.choice(n_candidates, size=init_points, replace=False)
+        else:
+            if len(initial_idx) >= n_candidates:
+                raise ValueError("The explicit initial BO points must be fewer than the candidate pool size.")
+            init_points = len(initial_idx)
         selected_idx = list(initial_idx.tolist())
         selection_records = [
             {
@@ -319,6 +392,37 @@ class ThreeObjectiveDiscreteBO:
             }
             for order, pool_idx in enumerate(selected_idx, start=1)
         ]
+
+        def build_target_hit_info(current_selected_idx, current_selection_records):
+            if target_objectives is None:
+                return {}
+            current_selected_df = self.pool_predictions.iloc[current_selected_idx].reset_index(drop=True)
+            target_values = pd.Series(target_objectives).loc[self.objective_names]
+            target_mask = (
+                current_selected_df.loc[:, self.objective_names].astype(float)
+                > (target_values.astype(float) - target_tolerance)
+            ).all(axis=1)
+            if not target_mask.any():
+                return {
+                    "target_achieved": False,
+                    "target_hit_batch": np.nan,
+                    "target_hit_selection_order": np.nan,
+                    "target_hit_pool_index": np.nan,
+                    "target_hit_min_margin": np.nan,
+                }
+
+            first_hit_position = int(np.where(target_mask.to_numpy())[0][0])
+            first_hit_record = current_selection_records[first_hit_position]
+            first_hit_objectives = current_selected_df.loc[first_hit_position, self.objective_names].astype(float)
+            first_hit_margins = first_hit_objectives - target_values.astype(float)
+            return {
+                "target_achieved": True,
+                "target_hit_batch": int(first_hit_record["batch"]),
+                "target_hit_selection_order": int(first_hit_record["selection_order"]),
+                "target_hit_pool_index": int(first_hit_record["pool_index"]),
+                "target_hit_min_margin": float(first_hit_margins.min()),
+            }
+
         available_mask = np.ones(n_candidates, dtype=bool)
         available_mask[initial_idx] = False
 
@@ -329,9 +433,17 @@ class ThreeObjectiveDiscreteBO:
 
         history = []
         ref_point = train_y.min(dim=0).values - 0.1
-        history.append({"batch": 0, "n_selected": len(selected_idx), "hypervolume": float(__import__("botorch").utils.multi_objective.box_decompositions.dominated.DominatedPartitioning(ref_point=ref_point, Y=train_y).compute_hypervolume().item())})
+        initial_history_record = {
+            "batch": 0,
+            "n_selected": len(selected_idx),
+            "hypervolume": float(__import__("botorch").utils.multi_objective.box_decompositions.dominated.DominatedPartitioning(ref_point=ref_point, Y=train_y).compute_hypervolume().item()),
+        }
+        initial_history_record.update(build_target_hit_info(selected_idx, selection_records))
+        history.append(initial_history_record)
 
         for batch_id in range(1, n_batches + 1):
+            if stop_on_target and history[-1].get("target_achieved", False):
+                break
             mll, model = self._build_model(train_x, train_y)
             fit_gpytorch_mll(mll)
             ref_point = train_y.min(dim=0).values - 0.1
@@ -349,7 +461,13 @@ class ThreeObjectiveDiscreteBO:
             available_indices = np.where(available_mask)[0]
             if len(available_indices) == 0:
                 break
-            new_x, _ = optimize_acqf_discrete(acq_function=acq_func, q=min(batch_size, len(available_indices)), choices=available_x, unique=True)
+            new_x, _ = optimize_acqf_discrete(
+                acq_function=acq_func,
+                q=min(batch_size, len(available_indices)),
+                choices=available_x,
+                unique=True,
+                max_batch_size=discrete_acqf_max_batch_size,
+            )
             chosen_pool_indices = []
             for row in new_x:
                 match = torch.isclose(available_x, row.unsqueeze(0)).all(dim=1)
@@ -372,7 +490,13 @@ class ThreeObjectiveDiscreteBO:
             selected_y = self.pool_y[selected_idx]
             train_x = torch.cat([self.observed_x, selected_x], dim=0) if self.observed_x is not None and self.observed_y is not None else selected_x
             train_y = torch.cat([self.observed_y, selected_y], dim=0) if self.observed_x is not None and self.observed_y is not None else selected_y
-            history.append({"batch": batch_id, "n_selected": len(selected_idx), "hypervolume": float(__import__("botorch").utils.multi_objective.box_decompositions.dominated.DominatedPartitioning(ref_point=ref_point, Y=train_y).compute_hypervolume().item())})
+            history_record = {
+                "batch": batch_id,
+                "n_selected": len(selected_idx),
+                "hypervolume": float(__import__("botorch").utils.multi_objective.box_decompositions.dominated.DominatedPartitioning(ref_point=ref_point, Y=train_y).compute_hypervolume().item()),
+            }
+            history_record.update(build_target_hit_info(selected_idx, selection_records))
+            history.append(history_record)
 
         self.selected_indices = selected_idx
         self.history = pd.DataFrame(history)
@@ -385,6 +509,43 @@ class ThreeObjectiveDiscreteBO:
             axis=1,
         )
         selected_candidates["source"] = "virtual_selected"
+        target_hit_summary = pd.DataFrame()
+        if target_objectives is not None:
+            target_values = pd.Series(target_objectives).loc[self.objective_names]
+            selected_objective_df = selected_candidates.loc[:, self.objective_names].astype(float)
+            selected_candidates["target_achieved"] = (
+                selected_objective_df > (target_values.astype(float) - target_tolerance)
+            ).all(axis=1)
+            selected_candidates["target_min_margin"] = selected_objective_df.subtract(target_values, axis=1).min(axis=1)
+            hit_rows = selected_candidates[selected_candidates["target_achieved"]].copy()
+            if not hit_rows.empty:
+                first_hit = hit_rows.sort_values("selection_order").iloc[0]
+                target_hit_summary = pd.DataFrame(
+                    [
+                        {
+                            "target_achieved": True,
+                            "target_hit_batch": int(first_hit["batch"]),
+                            "target_hit_selection_order": int(first_hit["selection_order"]),
+                            "target_hit_pool_index": int(first_hit["pool_index"]),
+                            "target_hit_min_margin": float(first_hit["target_min_margin"]),
+                            **{f"target_{name}": target_objectives[name] for name in self.objective_names},
+                            **{f"hit_{name}": float(first_hit[name]) for name in self.objective_names},
+                        }
+                    ]
+                )
+            else:
+                target_hit_summary = pd.DataFrame(
+                    [
+                        {
+                            "target_achieved": False,
+                            "target_hit_batch": np.nan,
+                            "target_hit_selection_order": np.nan,
+                            "target_hit_pool_index": np.nan,
+                            "target_hit_min_margin": np.nan,
+                            **{f"target_{name}": target_objectives[name] for name in self.objective_names},
+                        }
+                    ]
+                )
         if self.observed_predictions is not None:
             observed_frame = self.observed_predictions.copy().reset_index(drop=True)
             observed_frame["selection_order"] = np.nan
@@ -402,6 +563,8 @@ class ThreeObjectiveDiscreteBO:
             "selected_indices": selected_idx,
             "selection_trace": selection_trace,
             "objective_constraints": self.objective_constraints,
+            "target_objectives": target_objectives,
+            "target_hit_summary": target_hit_summary,
             "selected_candidates": selected_candidates,
             "combined_selected_candidates": combined_selected,
             "selected_objectives": pd.DataFrame(self.pool_y[selected_idx].numpy(), columns=self.objective_names),

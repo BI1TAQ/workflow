@@ -51,12 +51,12 @@ class XGBOnlyModel:
             "objective": "reg:squarederror",
             "eval_metric": "rmse",
         }
-        config = {**defaults, **xgb_para}
+        config = {**defaults, "random_state": random_state, "n_jobs": 1, **xgb_para}
         self.x_train = x_train
         self.y_train = np.asarray(y_train).ravel()
         self.x_test = x_test
         self.y_test = np.asarray(y_test).ravel()
-        self.model = XGBRegressor(random_state=random_state, n_jobs=1, **config)
+        self.model = XGBRegressor(**config)
 
     def fit(self):
         self.model.fit(self.x_train, self.y_train)

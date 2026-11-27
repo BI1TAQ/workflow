@@ -2,3 +2,9 @@ alloy_combinations.csv
 data_virtual_record.csv
 *.pyc
 __pycache__/
+data/
+outputs/
+*.xlsx
+*.xls
+*.joblib
+*.pkl

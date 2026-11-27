@@ -9,17 +9,19 @@ from configs import RAW_INPUT_COLUMNS
 PROCESS_COLUMNS = RAW_INPUT_COLUMNS[-4:]
 DEFAULT_ELEMENT_COLUMNS = [col for col in RAW_INPUT_COLUMNS if col not in PROCESS_COLUMNS]
 DEFAULT_RECODE_SHEETS = ["YS_TS_EL", "IP", "JS", "Sheet4", "Sheet1", "Sheet2"]
+MISSING_COMPOSITION_WT_PERCENT = {"O": 0.0005, "N": 0.005, "S": 0.005, "P": 0.005}
 
 
 def align_raw_input_columns(raw_df, expected_columns=RAW_INPUT_COLUMNS):
     aligned = raw_df.copy()
     for col in expected_columns:
         if col not in aligned.columns:
-            aligned[col] = 0.0
+            aligned[col] = np.nan
     aligned = aligned.loc[:, expected_columns].copy()
     for col in expected_columns:
         aligned[col] = pd.to_numeric(aligned[col], errors="coerce")
-    return aligned.fillna(0.0)
+    return aligned.fillna({col: MISSING_COMPOSITION_WT_PERCENT.get(col, 0.0)
+                           for col in expected_columns})
 
 
 def load_descriptor_tables(path_param):
@@ -57,7 +59,7 @@ def _resolve_process_frame(raw_df):
 
 
 def record(data, source_data_deltaH, source_data_R_VEC):
-    raw_df = data.copy()
+    raw_df = align_raw_input_columns(data)
     active_element_columns = _resolve_active_element_columns(raw_df, source_data_deltaH, source_data_R_VEC)
 
     elements = raw_df.loc[:, active_element_columns].copy()
@@ -124,20 +126,18 @@ def record(data, source_data_deltaH, source_data_R_VEC):
     R = 8.314  # J/(mol K)
 
     # Annealing / recrystallization reference parameters.
-    # The reference point is the experimentally used alloy:
-    # Fe82.285-Cr14.85-C0.016-N0.005-O0.001-S0.005-P0.005-Nb0.12
-    # Al0-Si0-Ni0-Cu1.34-Mo1.36-Mn0-Zr0-Y0.013-Co0-V0-La0.0048,
-    # annealed at 950 C for 5 min.
+    # Nominal reference: Fe-14Cr-1.3Cu-1.3Mo-0.12Nb-0.016C,
+    # annealed at 950 C for 5 min (Supplementary Section S2.2).
     # Composition factors below are normalized to this reference alloy, so this
     # alloy gives anneal_completion_index ~= 1 at 950 C / 5 min.
-    Q_rex_base = 238000  # J/mol
+    Q_rex_base = 365000  # J/mol
     T_rex_ref = 950 + 273.15  # K
     t_rex_ref = 5  # min
 
     # Aging / precipitation parameters.
-    Q_prec = 238000  # J/mol
+    Q_prec = 365000  # J/mol
     D0 = 7.8e-5  # m^2/s
-    Cm = 0.95
+    Cm = 95.0  # wt.%, on the same scale as Cu supersaturation
     precipitate_r = 5e-9
 
     element_index_map = {name: idx for idx, name in enumerate(element_cols)}
@@ -164,65 +164,56 @@ def record(data, source_data_deltaH, source_data_R_VEC):
     c_eff = np.where(c_wt >= carbon_ignore_threshold, c_wt, 0.0)
 
     # Reference composition for the annealing recoding.
-    ref_cr = 14.85
-    ref_cu = 1.34
-    ref_mo = 1.36
+    ref_cr = 14.0
+    ref_cu = 1.3
+    ref_mo = 1.3
     ref_nb = 0.12
     ref_c_eff = 0.016
     ref_si = 0.0
     ref_ni = 0.0
     ref_mn = 0.0
     ref_v = 0.0
-    ref_nb_c_pinning = ref_nb * (ref_c_eff + 1e-6)
-    ref_v_c_pinning = ref_v * (ref_c_eff + 1e-6)
+    ref_nb_c_pinning = ref_nb * ref_c_eff 
+    ref_v_c_pinning = ref_v * ref_c_eff 
 
     # For the reduced alloy system, the annealing recoding is centered on:
     # 1) ferrite stability and solute drag (Cr / Mo / Si),
     # 2) carbide / microalloy pinning (Nb / V / C),
-    # 3) recovery-promoting terms (Cu, partially Ni).
-    nb_c_pinning = nb_wt * (c_eff + 1e-6)
-    v_c_pinning = v_wt * (c_eff + 1e-6)
-    ferrite_stability = (
-        cr_wt
-        + 1.5 * mo_wt
-        + 1.2 * si_wt
-        + 0.4 * nb_wt
-        + 0.3 * v_wt
-        - 0.5 * ni_wt
-        - 0.15 * mn_wt
-    )
+    # 3) empirical Cu and Ni terms as tabulated in Table S4.
+    nb_c_pinning = nb_wt * c_eff 
+    v_c_pinning = v_wt * c_eff 
 
     # A phenomenological resistance term for ferritic stainless steel:
     # Cr / Mo / Si primarily contribute to ferrite stability and solute drag;
     # Nb / V / C raise recrystallization resistance through carbide pinning;
-    # Cu and Ni are treated as weak recovery-promoting terms.
+    # Cu and Ni use the empirical positive coefficients in Table S4.
     raw_recrystallization_resistance = (
         1.0
-        + 0.012 * cr_wt
-        + 0.045 * mo_wt
-        + 0.018 * si_wt
+        + 0.03 * cr_wt
+        + 0.09 * mo_wt
+        + 0.015 * si_wt
         + 0.18 * nb_wt
         + 0.06 * v_wt
-        + 2.5 * c_eff
-        + 30.0 * nb_c_pinning
-        + 10.0 * v_c_pinning
+        + 0.25 * c_eff
+        + 0.3 * nb_c_pinning
+        + 0.1 * v_c_pinning
         + 0.01 * mn_wt
-        - 0.008 * cu_wt
-        - 0.005 * ni_wt
+        + 0.008 * cu_wt
+        + 0.005 * ni_wt
     )
     ref_recrystallization_resistance = (
         1.0
-        + 0.012 * ref_cr
-        + 0.045 * ref_mo
-        + 0.018 * ref_si
+        + 0.03 * ref_cr
+        + 0.09 * ref_mo
+        + 0.015 * ref_si
         + 0.18 * ref_nb
         + 0.06 * ref_v
-        + 2.5 * ref_c_eff
-        + 30.0 * ref_nb_c_pinning
-        + 10.0 * ref_v_c_pinning
+        + 0.25 * ref_c_eff
+        + 0.3 * ref_nb_c_pinning
+        + 0.1 * ref_v_c_pinning
         + 0.01 * ref_mn
-        - 0.008 * ref_cu
-        - 0.005 * ref_ni
+        + 0.008 * ref_cu
+        + 0.005 * ref_ni
     )
     recrystallization_resistance = np.clip(
         raw_recrystallization_resistance / ref_recrystallization_resistance,
@@ -250,6 +241,7 @@ def record(data, source_data_deltaH, source_data_R_VEC):
         + 8.0 * ref_c_eff
         + 10.0 * ref_nb_c_pinning
         + 3.0 * ref_v_c_pinning
+
     )
     t_rex_ref_eff = t_rex_ref * raw_ref_time_factor / reference_time_factor
 
@@ -322,7 +314,7 @@ def record(data, source_data_deltaH, source_data_R_VEC):
             local_t = np.full(deltaC.shape, np.nan, dtype=float)
             local_t[valid_mask] = Cm * precipitate_r**2 / (2.0 * DT[valid_mask] * deltaC[valid_mask])
             precipitation_rate[aging_mask] = np.divide(
-                aging_time[aging_mask],
+                aging_time[aging_mask] * 60.0,  # minutes to diffusion-time seconds
                 local_t,
                 out=np.zeros_like(aging_time[aging_mask], dtype=float),
                 where=np.isfinite(local_t) & (np.abs(local_t) > 1e-12),

@@ -125,10 +125,12 @@ def generate_alloy_combinations(
     batch=2**15,
     chunk_size=100_000,
     seed=42,
+    feature_ranges=None,
 ):
     rng = np.random.default_rng(seed)
 
-    feature_ranges = build_feature_ranges(path=path, sheet_name=sheet_name)
+    if feature_ranges is None:
+        feature_ranges = build_feature_ranges(path=path, sheet_name=sheet_name)
     heat_treat_grid = generate_heat_treatment(feature_ranges)
     if not heat_treat_grid:
         raise ValueError("The heat-treatment grid is empty. Check the source sheet values.")

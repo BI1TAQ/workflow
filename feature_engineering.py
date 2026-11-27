@@ -22,11 +22,7 @@ def load_descriptor_tables(path_param):
 
 
 def align_raw_input_columns(raw_df, expected_columns=RAW_INPUT_COLUMNS):
-    aligned = raw_df.copy()
-    for col in expected_columns:
-        if col not in aligned.columns:
-            aligned[col] = 0.0
-    return aligned.loc[:, expected_columns]
+    return record_data.align_raw_input_columns(raw_df, expected_columns)
 
 
 def extract_raw_input_columns(raw_df, raw_columns=RAW_INPUT_COLUMNS):
@@ -116,7 +112,8 @@ def build_engineered_dataset(path_xlsx, sheet_name, x_slice, y_col, source_data_
     y_full = pd.to_numeric(raw_df[target_col_name], errors="coerce").copy()
 
     x_missing_by_col = x_raw_full.isna().sum()
-    x_raw_full = x_raw_full.fillna(0.0)
+    x_missing_total = int(x_missing_by_col.sum())
+    x_raw_full = align_raw_input_columns(x_raw_full)
     valid_mask = y_full.notna()
     x_raw = x_raw_full.loc[valid_mask].reset_index(drop=True)
     y = y_full.loc[valid_mask].reset_index(drop=True)
@@ -140,7 +137,7 @@ def build_engineered_dataset(path_xlsx, sheet_name, x_slice, y_col, source_data_
         "missing_report": {
             "sheet": sheet_name,
             "target_col": target_col_name,
-            "x_missing_total_before_fill": int(x_raw_full.isna().sum().sum()),
+            "x_missing_total_before_fill": x_missing_total,
             "y_missing_total_before_drop": int(y_full.isna().sum()),
             "rows_before_y_drop": len(raw_df),
             "rows_after_y_drop": len(y),
