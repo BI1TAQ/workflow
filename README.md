@@ -44,7 +44,6 @@ See DATA_ACCESS.md, DATA_DICTIONARY.md and KNOWN_ISSUES.md.
 - run_demo.py: standalone synthetic workflow smoke test.
 - requirements.txt: pinned dependencies from the checked local environment.
 - validate_archive.py: synthetic regression checks.
-- LICENSE_PENDING.txt: notice that a reuse license has not yet been selected.
 
 The demonstration scripts do not upload files or create Zenodo records.
 
